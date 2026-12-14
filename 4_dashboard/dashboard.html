@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<!--
+  dashboard.html — 제스처 스마트 조명 · 추가 기능 ②: BLE 웹 대시보드
+  ---------------------------------------------------------------------------
+  [무엇을 하는가]
+   - Web Bluetooth 로 보드(GestureLight)에 연결해, 보드가 Notify 로 보내는
+     인식 결과·조명 상태를 실시간으로 보여주고 기록한다.
+   - 버튼으로 보드에 명령을 써서(Write) 조명을 원격 제어한다 (역방향 제어).
+   - "보드 실측" 패널로 제스처별 10회 시도 성공 횟수를 세어 CSV 로 저장한다
+     (평가 기준 '보드 실측 검증', 발표 17번 슬라이드).
+  [실행]
+   - PC: Chrome 또는 Edge 에서 이 파일을 연다. (file:// 로 안 되면 이 폴더에서
+     `python -m http.server 8000` 실행 후 http://localhost:8000/dashboard.html)
+   - 안드로이드: Chrome 에서 열기. iPhone Safari 는 Web Bluetooth 미지원(Bluefy 앱 사용).
+  [BLE 데이터 형식]  gesture.ino 의 [2] 주석과 같다
+   status 8바이트: 순번, 제스처(0 circle/1 swipe/2 lift/3 negative/255 원격),
+                   확률×100, ON(1)/OFF(0), 색상 번호, 밝기%, 추론시간 ms(2바이트 LE)
+   command 1바이트: 1 ON/OFF, 2 색상, 3 밝기
+  [참고] MDN Web Bluetooth API 문서
+-->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gesture Light 대시보드</title>
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --line:#2a2f3a; --text:#e8eaf0; --muted:#8b93a7; --accent:#ff9a3c; --ok:#3ecf8e; --bad:#ff5d5d; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:12px; padding:16px 24px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:18px; margin:0; flex:1; }
+  .pill { font-size:12px; padding:4px 10px; border-radius:999px; background:#2a2f3a; color:var(--muted); }
+  .pill.on { background:rgba(62,207,142,.15); color:var(--ok); }
+  button { font:inherit; border:1px solid var(--line); background:#222733; color:var(--text); padding:8px 14px; border-radius:8px; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); color:#1a1200; border-color:var(--accent); font-weight:600; }
+  button:disabled { opacity:.4; cursor:not-allowed; }
+  main { display:grid; grid-template-columns: 320px 1fr; gap:16px; padding:16px 24px; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
+  .card h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:0 0 12px; }
+  #lamp { width:180px; height:180px; border-radius:50%; margin:8px auto 16px; background:#222; box-shadow:0 0 0 6px #1d2029 inset; transition: all .25s; }
+  .kv { display:grid; grid-template-columns: 1fr auto; row-gap:6px; font-size:14px; }
+  .kv span:nth-child(odd) { color:var(--muted); }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+  #lastGesture { font-size:28px; font-weight:700; margin:4px 0; }
+  #lastProb { color:var(--muted); font-size:14px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:500; }
+  td.num { text-align:right; font-variant-numeric: tabular-nums; }
+  #logWrap { max-height:320px; overflow:auto; }
+  .tag { font-size:11px; padding:2px 6px; border-radius:4px; background:#2a2f3a; }
+  .tag.ok { color:var(--ok); } .tag.bad { color:var(--bad); }
+  select { font:inherit; background:#222733; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:7px; }
+  .hint { color:var(--muted); font-size:12px; margin-top:8px; line-height:1.5; }
+  code { font-size:12px; color:#ffc58f; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Gesture Light · BLE 대시보드</h1>
+  <span id="conn" class="pill">연결 안 됨</span>
+  <button id="btnConnect" class="primary">보드 연결</button>
+</header>
+
+<main>
+  <!-- 왼쪽: 조명 상태와 원격 제어 -->
+  <section>
+    <div class="card">
+      <h2>조명 상태</h2>
+      <div id="lamp"></div>
+      <div class="kv">
+        <span>전원</span><span id="vPower">-</span>
+        <span>색상</span><span id="vColor">-</span>
+        <span>밝기</span><span id="vLevel">-</span>
+        <span>보드 추론 시간</span><span id="vInfer">-</span>
+        <span>주변 조도</span><span id="vLux">-</span>
+        <span>자동 밝기</span><span id="vAuto">-</span>
+      </div>
+      <div class="row">
+        <button data-cmd="1" disabled>ON / OFF</button>
+        <button data-cmd="2" disabled>색상 변경</button>
+        <button data-cmd="3" disabled>밝기 UP</button>
+        <button data-cmd="4" disabled>자동 밝기</button>
+      </div>
+      <p class="hint">버튼은 BLE Write 로 보드에 명령을 보냅니다. 앞의 셋은 원 그리기·스와이프·들어올리기와 같은 동작을 하고, '자동 밝기'는 조도 센서로 밝기를 자동 조절하는 모드를 켜고 끕니다.</p>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <h2>마지막 인식</h2>
+      <div id="lastGesture">-</div>
+      <div id="lastProb">제스처를 해 보세요</div>
+      <p class="hint">보드가 보낸 값(JSON 표시): <br><code id="lastJson">-</code></p>
+    </div>
+  </section>
+
+  <!-- 오른쪽: 실측 집계와 로그 -->
+  <section>
+    <div class="card">
+      <h2>보드 실측 (제스처별 10회 시도)</h2>
+      <div class="row" style="margin-top:0; align-items:center">
+        <label>지금 시험하는 동작
+          <select id="target">
+            <option value="">(기록 안 함)</option>
+            <option value="circle">원 그리기</option>
+            <option value="swipe">스와이프</option>
+            <option value="lift">들어올리기</option>
+            <option value="negative">negative (일상 동작)</option>
+          </select>
+        </label>
+        <button id="btnMiss">반응 없음 +1</button>
+        <button id="btnReset">집계 초기화</button>
+        <button id="btnCsv">CSV 저장</button>
+      </div>
+      <p class="hint">
+        시험할 동작을 고른 뒤 10번 수행하세요. 인식 결과가 오면 자동으로 <b>성공/오인식</b>이 기록됩니다.
+        보드가 아무 반응도 안 했을 때는 <b>반응 없음 +1</b>을 누르세요.
+        negative 는 반응이 없어야 성공이므로, 반응 없음이 성공으로, 조명이 바뀌면 오작동으로 셉니다.
+      </p>
+      <table>
+        <thead><tr><th>동작</th><th class="num">시도</th><th class="num">성공</th><th class="num">오인식/오작동</th><th class="num">성공률</th></tr></thead>
+        <tbody id="statBody"></tbody>
+      </table>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <h2>인식 로그</h2>
+      <div id="logWrap">
+        <table>
+          <thead><tr><th>시각</th><th>출처</th><th>결과</th><th class="num">확률</th><th>조명</th><th>실측</th></tr></thead>
+          <tbody id="logBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+// ===== [1] 보드와 맞춘 상수 (gesture.ino 의 UUID·라벨·색상 순서와 같아야 함) =====
+const SERVICE_UUID = "19b10010-e8f2-537e-4f6c-d104768a1214";
+const STATUS_UUID  = "19b10011-e8f2-537e-4f6c-d104768a1214";
+const COMMAND_UUID = "19b10012-e8f2-537e-4f6c-d104768a1214";
+const LABELS = ["circle", "swipe", "lift", "negative"];
+const LABEL_KO = { circle: "원 그리기", swipe: "스와이프", lift: "들어올리기", negative: "negative" };
+const COLORS = [[255,147,41],[201,226,255],[255,0,0],[0,255,0],[0,0,255]];
+const COLOR_NAMES = ["WARM", "COOL", "RED", "GREEN", "BLUE"];
+const REMOTE = 255;
+
+let device = null, statusChar = null, commandChar = null;
+let lastSeq = -1;
+const $ = (id) => document.getElementById(id);
+
+// ===== [2] 실측 집계: 브라우저를 새로고침해도 남도록 localStorage 에 저장 =====
+let stats = JSON.parse(localStorage.getItem("gl_stats") || "null") || freshStats();
+let logRows = JSON.parse(localStorage.getItem("gl_log") || "[]");
+function freshStats() { const s = {}; LABELS.forEach(l => s[l] = { tries: 0, ok: 0, wrong: 0 }); return s; }
+function save() { localStorage.setItem("gl_stats", JSON.stringify(stats)); localStorage.setItem("gl_log", JSON.stringify(logRows.slice(-500))); }
+
+function renderStats() {
+  $("statBody").innerHTML = LABELS.map(l => {
+    const s = stats[l]; const rate = s.tries ? Math.round(s.ok / s.tries * 100) + "%" : "-";
+    return `<tr><td>${LABEL_KO[l]}</td><td class="num">${s.tries}</td><td class="num">${s.ok}</td><td class="num">${s.wrong}</td><td class="num">${rate}</td></tr>`;
+  }).join("");
+}
+function renderLog() {
+  $("logBody").innerHTML = logRows.slice().reverse().map(r =>
+    `<tr><td>${r.time}</td><td>${r.src}</td><td>${r.g}</td><td class="num">${r.p}</td><td>${r.light}</td>` +
+    `<td>${r.judge ? `<span class="tag ${r.judge === "성공" ? "ok" : "bad"}">${r.judge}</span>` : ""}</td></tr>`).join("");
+}
+
+// ===== [3] 연결 =====
+// 서비스 UUID 로 필터링해서 GestureLight 보드만 선택 창에 뜨게 한다
+async function connect() {
+  if (!navigator.bluetooth) { alert("이 브라우저는 Web Bluetooth 를 지원하지 않습니다. PC/안드로이드 Chrome 을 사용하세요."); return; }
+  try {
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE_UUID] }] });
+    device.addEventListener("gattserverdisconnected", onDisconnected);
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SERVICE_UUID);
+    statusChar = await svc.getCharacteristic(STATUS_UUID);
+    commandChar = await svc.getCharacteristic(COMMAND_UUID);
+    statusChar.addEventListener("characteristicvaluechanged", e => onStatus(e.target.value));
+    await statusChar.startNotifications();          // 보드의 Notify 수신 시작
+    onStatus(await statusChar.readValue(), true);   // 현재 상태 1회 읽기
+    setConnected(true);
+  } catch (err) {
+    console.error(err);
+    $("conn").textContent = "연결 실패: " + err.message;
+  }
+}
+function onDisconnected() { setConnected(false); }
+function setConnected(on) {
+  $("conn").textContent = on ? `연결됨 · ${device.name || "GestureLight"}` : "연결 끊김";
+  $("conn").classList.toggle("on", on);
+  $("btnConnect").textContent = on ? "연결 해제" : "보드 연결";
+  document.querySelectorAll("button[data-cmd]").forEach(b => b.disabled = !on);
+}
+
+// ===== [4] 보드가 보낸 11바이트 해석 (구버전 8바이트도 처리) → 화면 갱신·로그·실측 집계 =====
+function onStatus(dv, initial = false) {
+  if (dv.byteLength < 8) return;
+  const seq = dv.getUint8(0), g = dv.getUint8(1), p = dv.getUint8(2) / 100;
+  const on = dv.getUint8(3) === 1, color = dv.getUint8(4), lv = dv.getUint8(5);
+  const inferMs = dv.getUint16(6, true);
+  // [8] 자동 밝기 여부, [9..10] 조도(clear 값, 0xFFFF = 센서 없음)
+  const autoLv = dv.byteLength >= 11 ? dv.getUint8(8) === 1 : null;
+  const lux    = dv.byteLength >= 11 ? dv.getUint16(9, true) : null;
+  if (seq === lastSeq) return;   // 같은 패킷이 Read·Notify 로 두 번 오는 경우 무시
+  lastSeq = seq;
+
+  // 조명 그림: 색 × 밝기
+  const c = COLORS[color] || [0,0,0], k = on ? lv / 100 : 0;
+  const rgb = `rgb(${c.map(v => Math.round(v * (0.15 + 0.85 * k)) * (on ? 1 : 0) + (on ? 0 : 34)).join(",")})`;
+  $("lamp").style.background = rgb;
+  $("lamp").style.boxShadow = on ? `0 0 ${20 + lv * 0.6}px ${lv / 4}px ${rgb}` : "0 0 0 6px #1d2029 inset";
+  $("vPower").textContent = on ? "ON" : "OFF";
+  $("vColor").textContent = COLOR_NAMES[color] || color;
+  $("vLevel").textContent = lv + "%";
+  $("vInfer").textContent = inferMs ? inferMs + " ms" : "-";
+  $("vLux").textContent  = lux === null || lux === 0xFFFF ? "센서 없음" : lux;
+  $("vAuto").textContent = autoLv === null ? "-" : (autoLv ? "ON (조도 기준)" : "OFF (수동)");
+
+  // 발표자료와 같은 JSON 모양으로 표시
+  const gName = g === REMOTE ? "REMOTE" : (LABELS[g] || "?").toUpperCase();
+  $("lastJson").textContent = JSON.stringify({ g: gName, p, light: on ? "ON" : "OFF", color, lv, auto: autoLv, lux });
+  if (initial || g === REMOTE && p === 0) return;   // 연결 직후 상태 동기화는 로그에 안 남김
+
+  const isGesture = g !== REMOTE;
+  if (isGesture) {
+    $("lastGesture").textContent = LABEL_KO[LABELS[g]] || g;
+    $("lastProb").textContent = `확률 ${(p * 100).toFixed(0)}% · 추론 ${inferMs} ms`;
+  }
+
+  // 실측 집계: 시험 중인 동작과 비교
+  let judge = "";
+  const target = $("target").value;
+  if (isGesture && target) {
+    stats[target].tries++;
+    if (target !== "negative" && LABELS[g] === target) { stats[target].ok++; judge = "성공"; }
+    else { stats[target].wrong++; judge = target === "negative" ? "오작동" : "오인식"; }
+  }
+  logRows.push({ time: new Date().toLocaleTimeString(), src: isGesture ? "제스처" : "대시보드",
+                 g: isGesture ? LABELS[g] : "remote", p: isGesture ? p.toFixed(2) : "-",
+                 light: `${on ? "ON" : "OFF"} ${COLOR_NAMES[color]} ${lv}%`, target, judge });
+  save(); renderStats(); renderLog();
+}
+
+// ===== [5] 역방향 제어: 버튼 → 1바이트 Write =====
+async function sendCmd(n) {
+  if (!commandChar) return;
+  try { await commandChar.writeValueWithoutResponse(Uint8Array.of(n)); }
+  catch { await commandChar.writeValue(Uint8Array.of(n)); }   // 구형 브라우저 대비
+}
+
+// ===== [6] 버튼 연결 =====
+$("btnConnect").onclick = () => (device && device.gatt.connected) ? device.gatt.disconnect() : connect();
+document.querySelectorAll("button[data-cmd]").forEach(b => b.onclick = () => sendCmd(+b.dataset.cmd));
+$("btnMiss").onclick = () => {
+  // 보드가 반응하지 않은 시도: 제스처면 실패, negative 면 성공(무시해야 정상)
+  const t = $("target").value; if (!t) { alert("먼저 시험할 동작을 고르세요."); return; }
+  stats[t].tries++; if (t === "negative") stats[t].ok++;
+  logRows.push({ time: new Date().toLocaleTimeString(), src: "수동", g: "(반응 없음)", p: "-", light: "-", target: t,
+                 judge: t === "negative" ? "성공" : "미인식" });
+  save(); renderStats(); renderLog();
+};
+$("btnReset").onclick = () => { if (confirm("실측 집계와 로그를 지울까요?")) { stats = freshStats(); logRows = []; save(); renderStats(); renderLog(); } };
+$("btnCsv").onclick = () => {
+  // 보고서용: 집계 표 + 전체 로그를 CSV 로 내려받기 (엑셀에서 한글 깨짐 방지용 BOM 포함)
+  let csv = "동작,시도,성공,오인식/오작동,성공률\n" + LABELS.map(l => {
+    const s = stats[l]; return `${l},${s.tries},${s.ok},${s.wrong},${s.tries ? (s.ok / s.tries * 100).toFixed(0) + "%" : ""}`; }).join("\n");
+  csv += "\n\n시각,출처,결과,확률,조명,시험동작,판정\n" + logRows.map(r => [r.time, r.src, r.g, r.p, r.light, r.target, r.judge].join(",")).join("\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob(["﻿" + csv], { type: "text/csv" }));
+  a.download = "gesture_board_test.csv"; a.click();
+};
+renderStats(); renderLog();
+</script>
+</body>
+</html>

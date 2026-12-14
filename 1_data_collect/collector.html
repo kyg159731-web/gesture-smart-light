@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<!--
+  collector.html — 제스처 스마트 조명 · 1단계: 브라우저(Web Serial)로 IMU 데이터 수집
+  ---------------------------------------------------------------------------
+  [왜 만들었나]
+   collect_serial.py(pyserial)가 일부 Windows·Python 조합에서 보드 데이터를 받지 못해,
+   설치 없이 Chrome/Edge 만으로 수집할 수 있게 같은 기능을 웹 페이지로 만들었다.
+  [하는 일]
+   - 보드(collect.ino)에 'r' 을 보내 한 번 기록시키고, "-,-,-" + 128줄을 받는다.
+   - 받은 파형을 그래프로 보여주고, 저장/버리기를 고른다 (가비지 제거).
+   - 저장한 시도를 output_{제스처}_{이름}.txt 로 내려받는다 → 2_train/data/{제스처}/ 에 넣는다.
+  [실행] Chrome 또는 Edge 에서 이 파일을 연다. 아두이노 IDE 시리얼 모니터는 닫아 둔다.
+  [참고] MDN Web Serial API 문서
+-->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IMU 제스처 데이터 수집</title>
+<style>
+  body { margin:0; font-family: system-ui, "Malgun Gothic", sans-serif; background:#0f1115; color:#e8eaf0; }
+  header { padding:14px 22px; border-bottom:1px solid #2a2f3a; display:flex; gap:12px; align-items:center; }
+  header h1 { font-size:18px; margin:0; flex:1; }
+  main { padding:18px 22px; display:grid; gap:16px; max-width:1100px; }
+  .card { background:#181b22; border:1px solid #2a2f3a; border-radius:12px; padding:16px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  button, select, input { font:inherit; border:1px solid #2a2f3a; background:#222733; color:#e8eaf0; padding:9px 14px; border-radius:8px; }
+  button { cursor:pointer; } button:hover { border-color:#ff9a3c; }
+  button.primary { background:#ff9a3c; color:#1a1200; border-color:#ff9a3c; font-weight:700; }
+  button.big { font-size:20px; padding:14px 30px; }
+  button:disabled { opacity:.4; cursor:not-allowed; }
+  #status { font-size:13px; color:#8b93a7; }
+  #status.ok { color:#3ecf8e; }
+  #phase { font-size:44px; font-weight:800; text-align:center; min-height:60px; margin:6px 0; }
+  #phase.go { color:#3ecf8e; } #phase.wait { color:#ff5d5d; }
+  canvas { width:100%; height:220px; background:#11141a; border-radius:8px; }
+  table { border-collapse:collapse; font-size:14px; }
+  td, th { padding:6px 12px; border-bottom:1px solid #2a2f3a; text-align:right; }
+  th:first-child, td:first-child { text-align:left; }
+  .hint { color:#8b93a7; font-size:13px; line-height:1.6; }
+  .legend span { margin-right:14px; font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>IMU 제스처 데이터 수집 (Web Serial)</h1>
+  <span id="status">연결 안 됨</span>
+  <button id="btnConnect" class="primary">보드 연결</button>
+</header>
+<main>
+  <div class="card">
+    <div class="row">
+      <label>제스처
+        <select id="gesture">
+          <option value="circle">circle (원 그리기)</option>
+          <option value="swipe">swipe (좌→우 스와이프)</option>
+          <option value="lift">lift (들어올리기)</option>
+          <option value="negative">negative (일상 동작)</option>
+        </select>
+      </label>
+      <label>이름(영문) <input id="user" value="kim" size="8"></label>
+      <button id="btnRecord" class="primary big" disabled>● 기록 (Space)</button>
+      <button id="btnKeep" disabled>저장 (Enter)</button>
+      <button id="btnDrop" disabled>버리기 (D)</button>
+    </div>
+    <div id="phase"></div>
+    <canvas id="plot" width="1060" height="220"></canvas>
+    <div class="legend"><span style="color:#ff6b6b">■ x</span><span style="color:#51cf66">■ y</span><span style="color:#4dabf7">■ z</span><span id="info" class="hint"></span></div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <table>
+        <thead><tr><th>제스처</th><th>저장한 횟수 (이 브라우저)</th></tr></thead>
+        <tbody id="counts"></tbody>
+      </table>
+      <div class="row">
+        <button id="btnDownload">현재 제스처 txt 내려받기</button>
+        <button id="btnClear">현재 제스처 기록 지우기</button>
+      </div>
+    </div>
+    <p class="hint">
+      저장한 시도는 브라우저에 보관돼서 새로고침해도 남아요. 제스처마다 다 모으면 <b>txt 내려받기</b>를 누르고,
+      받은 <code>output_제스처_이름.txt</code> 파일을 <code>2_train/data/제스처/</code> 폴더에 넣으세요.<br>
+      순서: <b>Space</b>(기록) → 빨간 3·2·1 → <b>GO(초록)</b> 뜨면 1초 안에 제스처 한 번 → 5초 후 그래프 확인 → <b>Enter</b>(저장) 또는 <b>D</b>(버리기)
+    </p>
+  </div>
+</main>
+
+<script>
+// ===== [1] 상태 =====
+const GESTURES = ["circle", "swipe", "lift", "negative"];
+const SAMPLES = 128;                 // collect.ino 의 SAMPLES_PER_GESTURE 와 같아야 함
+let port = null, writer = null;
+let recording = false, rows = [], pending = null;
+// 저장한 시도: { circle: ["-,-,-\nx,y,z\n...", ...], ... } — localStorage 에 보관
+let store = JSON.parse(localStorage.getItem("imu_store") || "{}");
+GESTURES.forEach(g => store[g] = store[g] || []);
+const $ = id => document.getElementById(id);
+const save = () => localStorage.setItem("imu_store", JSON.stringify(store));
+
+function renderCounts() {
+  $("counts").innerHTML = GESTURES.map(g => `<tr><td>${g}</td><td>${store[g].length}</td></tr>`).join("");
+}
+
+// ===== [2] 보드 연결 (Web Serial) =====
+// DTR 신호를 켜야 Nano 33 BLE 가 '터미널 연결됨'으로 보고 데이터를 보낸다
+async function connect() {
+  if (!("serial" in navigator)) { alert("이 브라우저는 Web Serial 을 지원하지 않습니다. PC 의 Chrome 이나 Edge 를 쓰세요."); return; }
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    await port.setSignals({ dataTerminalReady: true, requestToSend: true });
+    writer = port.writable.getWriter();
+    $("status").textContent = "연결됨"; $("status").className = "ok";
+    $("btnRecord").disabled = false; $("btnConnect").disabled = true;
+    readLoop();
+  } catch (e) {
+    $("status").textContent = "연결 실패: " + e.message;
+  }
+}
+
+// 보드가 보내는 글자를 줄 단위로 잘라 handleLine 에 넘긴다
+async function readLoop() {
+  const reader = port.readable.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        handleLine(buf.slice(0, i).trim());
+        buf = buf.slice(i + 1);
+      }
+    }
+  } catch (e) {
+    $("status").textContent = "연결 끊김: " + e.message; $("status").className = "";
+    $("btnConnect").disabled = false; $("btnRecord").disabled = true;
+  }
+}
+
+// ===== [3] 보드 메시지 처리 =====
+function handleLine(line) {
+  if (!line) return;
+  if (line.startsWith("#")) {                       // 안내 메시지: 카운트다운 표시
+    const msg = line.slice(1).trim();
+    if (/^[0-9]$/.test(msg)) setPhase(msg, "wait");
+    else if (msg === "GO") setPhase("GO! 지금 제스처", "go");
+    else if (msg.startsWith("DONE")) finishRecording(msg);
+    return;
+  }
+  if (line === "-,-,-") { rows = []; return; }      // 시도 시작 구분자
+  if (!recording) return;
+  const v = line.split(",").map(Number);
+  if (v.length === 3 && v.every(Number.isFinite)) { rows.push(v); if (rows.length % 8 === 0) draw(rows); }
+}
+
+function setPhase(text, cls) { $("phase").textContent = text; $("phase").className = cls || ""; }
+
+// ===== [4] 기록 → 확인 → 저장/버리기 =====
+async function record() {
+  if (!writer || recording) return;
+  if (pending) dropPending();                       // 확인 안 한 이전 시도는 버림
+  recording = true; rows = [];
+  $("btnRecord").disabled = true; $("btnKeep").disabled = true; $("btnDrop").disabled = true;
+  setPhase("준비...", "wait");
+  await writer.write(new TextEncoder().encode("r"));
+  // 응답이 15초 안에 안 오면 실패로 처리
+  setTimeout(() => { if (recording && rows.length === 0) { recording = false; setPhase("보드 응답 없음 — 시리얼 모니터를 닫았는지 확인", "wait"); $("btnRecord").disabled = false; } }, 15000);
+}
+
+function finishRecording(msg) {
+  recording = false;
+  $("btnRecord").disabled = false;
+  draw(rows);
+  if (rows.length < SAMPLES) { setPhase(`${rows.length}줄만 받음 — 버림`, "wait"); return; }
+  pending = rows.slice(0, SAMPLES);
+  setPhase("저장할까요? (Enter / D)", "");
+  $("info").textContent = "  " + msg;
+  $("btnKeep").disabled = false; $("btnDrop").disabled = false;
+}
+
+function keepPending() {
+  if (!pending) return;
+  const g = $("gesture").value;
+  store[g].push("-,-,-\n" + pending.map(r => r.map(x => x.toFixed(1)).join(",")).join("\n"));
+  save(); renderCounts();
+  pending = null; $("btnKeep").disabled = true; $("btnDrop").disabled = true;
+  setPhase(`저장 완료 (${g} ${store[g].length}회)`, "go");
+}
+function dropPending() {
+  pending = null; $("btnKeep").disabled = true; $("btnDrop").disabled = true;
+  setPhase("버렸습니다", "");
+}
+
+// ===== [5] 그래프: x, y, z 파형 (-4000~4000 mg) =====
+function draw(data) {
+  const c = $("plot"), ctx = c.getContext("2d"), W = c.width, H = c.height;
+  ctx.clearRect(0, 0, W, H);
+  ctx.strokeStyle = "#2a2f3a"; ctx.beginPath(); ctx.moveTo(0, H / 2); ctx.lineTo(W, H / 2); ctx.stroke();
+  ["#ff6b6b", "#51cf66", "#4dabf7"].forEach((col, k) => {
+    ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.beginPath();
+    data.forEach((r, i) => {
+      const x = i / (SAMPLES - 1) * W, y = H / 2 - Math.max(-4000, Math.min(4000, r[k])) / 4000 * (H / 2);
+      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    });
+    ctx.stroke();
+  });
+}
+
+// ===== [6] txt 내려받기 / 지우기 =====
+function download() {
+  const g = $("gesture").value, user = ($("user").value || "user").trim();
+  if (!store[g].length) { alert(`${g} 에 저장된 시도가 없습니다.`); return; }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([store[g].join("\n") + "\n"], { type: "text/plain" }));
+  a.download = `output_${g}_${user}.txt`; a.click();
+}
+function clearGesture() {
+  const g = $("gesture").value;
+  if (confirm(`${g} 기록 ${store[g].length}개를 지울까요? (내려받은 뒤에 지우세요)`)) { store[g] = []; save(); renderCounts(); }
+}
+
+// ===== [7] 버튼·단축키 =====
+$("btnConnect").onclick = connect;
+$("btnRecord").onclick = record;
+$("btnKeep").onclick = keepPending;
+$("btnDrop").onclick = dropPending;
+$("btnDownload").onclick = download;
+$("btnClear").onclick = clearGesture;
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT") return;
+  if (e.code === "Space") { e.preventDefault(); record(); }
+  else if (e.key === "Enter") { e.preventDefault(); keepPending(); }
+  else if (e.key === "d" || e.key === "D") dropPending();
+});
+renderCounts();
+</script>
+</body>
+</html>
